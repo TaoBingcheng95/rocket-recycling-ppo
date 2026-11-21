@@ -44,6 +44,7 @@ def scale_matrix(sx=1.0, sy=1.0, sz=1.0):
 
     return ScaleMatrix
 
+
 def rotation_matrix(rx=0., ry=0., rz=0.):
 
     # input should be radians (e.g., 0, pi/2, pi)
@@ -103,4 +104,3 @@ def create_pose_matrix(tx=0., ty=0., tz=0.,
                  * np.asmatrix(base_correction)
 
     return np.array(PoseMatrix)
-

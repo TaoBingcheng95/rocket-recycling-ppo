@@ -1,0 +1,45 @@
+# hover 悬停任务训练配置；启动：python example_train.py --config cfg/hover.yaml
+task: hover          # 'hover' 或 'landing'
+seed: 0
+
+train:
+  max_episode: 15000    # 总训练轮数上限（含续训已有进度）。hover ~5k 收敛，留 10k 确认带；
+                        # 下方 early_stop 已开启，本值实际是安全上限而非预期运行长度
+  max_steps: 800
+  num_envs: 32
+  rollout_steps: 128
+  save_interval: 1000   # 每 1000 局保存/评估/绘图
+  eval_episodes: 10
+  # 收敛早停：已开启。确定性 eval 连续 patience 个观察点都在平台（success>=success_bar
+  # 且 return 距最优 <reward_eps）即 break，可省算力并避开 50k run 里 ep32k/48k 的
+  # 成功率漂移窗（实测该两点跌到 0.755 / 0.729，回报崩到 256.0）。
+  # best.pt 双键判据已独立保护产物，故早停纯粹是算力优化；下列取值与
+  # example_train._EARLY_STOP_DEFAULTS['hover'] 一致，写出来仅为自文档化。
+  # 预期停止点：ep1003 起每点均为平台点，已在 50k run 的实测曲线上回放 should_stop
+  # 验证于 ep4002 触发（该点 eval_return 366.942 / success 100%），约省 3/4 算力，
+  # 代价是 best 冻结点从 367.231 左移到 366.942（-0.289，量级 0.1%）。
+  early_stop:
+    enabled: true
+    success_bar: 1.0    # hover 确定性 eval 近似双峰，取满分
+    patience: 4         # 连续 4 个收敛观察点（hover 震荡小，比 landing 短）
+    reward_eps: 0.5     # 平台期 return 抖动量级
+    min_episodes: 3000  # 早于此绝不触发，防早期误停
+
+environment:
+  drag_model: 'quadratic'
+  drag_coefficient: 0.004
+  landing_reward: 'shaped_v2'  # hover 任务不使用，保留默认以通过校验
+  hover_reward: 'legacy'       # 3-seed 测试中收敛最快
+  obs_forecast: false          # 刹车预测特征为着陆设计，悬停用不到
+
+hyperparameters:
+  gamma: 0.99
+  gae_lambda: 0.95
+  learning_rate: 3.0e-4
+  ppo_epochs: 4
+  minibatch_size: 256
+  entropy_coef: 0.01
+  entropy_schedule: null
+
+resume: true
+resume_from: null

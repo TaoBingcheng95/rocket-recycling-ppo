@@ -63,7 +63,7 @@ def preview(net, task, max_steps, plot=None, wait_time=10, landing_reward="legac
         total_reward = 0.
         for step in range(max_steps):
             # Sample the learned policy without the old extra random exploration.
-            action, _, _ = net.get_action(state, exploration=0.)
+            action, _, _ = net.get_action(state)
             state, reward, done = env.step(action)
             total_reward += reward
             # env.render(window_name=window_name, wait_time=wait_time)

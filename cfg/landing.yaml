@@ -1,0 +1,54 @@
+# 训练实验配置，由 example_train.py 读取；启动时可传其他配置文件做对照实验：
+# python example_train.py                        # 使用默认配置 cfg/landing.yaml
+# python example_train.py --config cfg/xx.yaml   # 换一组参数
+# 本文件会被展平写入 run 目录的 config.yaml（键结构与历史 run 一致，
+# 推理侧 example_inference.py 与 resume 一致性校验直接读取该产物）。
+
+task: landing          # 'hover' 或 'landing'
+seed: 0                # 可复现的全新训练
+
+train:
+  max_episode: 30000    # 总训练轮数上限（含续训已有进度）。shaped_v2 首次稳定 ~7k，
+                        # 但 15k 预算实测收尾于低谷（ep15011 评估 90%，latest.pt 推理
+                        # x20 仅 18/20，未过 landing 门槛）；ep16k 起评估点全为 100%，
+                        # 30k 的 best.pt = 27.66。50k 可到 28.76，属递减收益，按需上调
+  max_steps: 800        # 单局最大步数（超时即终止；参与 step_id 特征归一化，改动会触发 ckpt 校验报错）
+  num_envs: 32          # 并行环境数
+  rollout_steps: 128    # 每次 PPO 更新前每个环境采集的步数
+  save_interval: 1000   # 每多少轮执行一次保存 / 评估 / 绘图
+  eval_episodes: 20     # 每次确定性评估的对局数（best.pt 的选择依据）。10 局时成功率
+                        # 分辨率只有 0.1（单局失败即 0.9），20 局分辨到 0.05
+  # 收敛早停（默认关闭 -> 行为与不设时一致，跑满 max_episode）。开启后：确定性
+  # eval 连续 patience 个观察点都在平台（success>=success_bar 且 return 距最优
+  # <reward_eps）即 break。landing 发现期 argmax 震荡跨 ~4-7k，patience 取 8 以
+  # 穿透假 100%；eval_episodes 已取 20 以保证触发信号分辨率。
+  # early_stop:
+  #   enabled: true
+  #   success_bar: 1.0    # 触地率满分
+  #   patience: 8         # 连续 8 个收敛观察点，穿透发现期震荡
+  #   reward_eps: 0.5     # 平台期 return 抖动量级
+  #   min_episodes: 5000  # 早于此绝不触发，防早期误停
+
+environment:            # 物理与奖励设置（与历史 ckpt 的 config.yaml environment 节同构）
+  drag_model: 'quadratic'   # 'linear' | 'quadratic'
+  drag_coefficient: 0.004   # m^-1；末端速度 ~49.5 m/s
+  landing_reward: 'shaped_v2'  # 'legacy' | 'shaped_v1'（硬 AND 门）| 'shaped_v2'（默认，软悬崖）
+  hover_reward: 'legacy'       # 3-seed 测试中收敛最快；'shaped_v1' 利于精度但学得慢
+  obs_forecast: false          # true 追加 2 个刹车预测特征（网络输入 9 -> 11），旧 9 维 ckpt 将不可加载
+
+hyperparameters:        # PPO 超参（写入并回读 config.yaml 的 hyperparameters 节）
+  gamma: 0.99           # 折扣因子
+  gae_lambda: 0.95      # GAE 优势估计系数
+  learning_rate: 3.0e-4 # Adam 学习率，注意保留小数点写法 3.0e-4，PyYAML 会把 3e-4 解析成字符串
+  ppo_epochs: 4         # 同一批数据重复优化轮数
+  minibatch_size: 256   # 小批大小
+  entropy_coef: 0.01    # 常数熵系数（entropy_schedule 为 null 时生效）
+  # 熵退火开关：null = 关闭（默认，行为不变）；[start, end, decay_episodes] = 前
+  # decay_episodes 轮线性退火 start -> end 后保持。与 shaped_v2 默认为 sub-additive
+  # （v2 底座仅 ~1.5x 提前首成功，裸 shaped_v1 底座 ~7x）。退火到 0.01 而非 0：
+  # H2 消融表明把后期熵压到 0 并不能修复 argmax 脆弱性。
+  entropy_schedule: null  # 例如 [0.05, 0.01, 30000]
+
+resume: true            # 当前 ckpt 目录存在 latest.pt 时续训
+resume_from: null       # 指定要续训的 run 目录；null 则新建带时间戳目录
+                        # 例如 'ckpts/landing_ppo_quadratic_0.004/20260921120000'

@@ -32,9 +32,10 @@ class Rocket(object):
     def __init__(self, max_steps, task='hover', rocket_type='falcon',
                  viewport_h=768, path_to_bg_img=None,
                  landing_reward="legacy",
-                 drag_model="quadratic", drag_coefficient=.004, hover_reward="legacy"):
+                 drag_model="quadratic", drag_coefficient=.004, hover_reward="legacy",
+                 obs_forecast=False, curriculum=False):
 
-        if landing_reward not in ("legacy", "shaped_v1"):
+        if landing_reward not in ("legacy", "shaped_v1", "shaped_v2"):
             raise ValueError("Unknown landing reward: " + landing_reward)
         if drag_model not in ("linear", "quadratic"):
             raise ValueError("Unknown drag model: " + drag_model)
@@ -49,6 +50,12 @@ class Rocket(object):
         self.landing_reward = landing_reward
         self.task = task
         self.rocket_type = rocket_type
+        # obs_forecast: append 2 braking-forecast features (9 -> 11 dim input).
+        # curriculum: anneal initial-state difficulty via self.difficulty (0 easy .. 1 hard).
+        # Both default off, preserving the legacy 9-dim observation and hard init.
+        self.obs_forecast = obs_forecast
+        self.curriculum = curriculum
+        self.difficulty = 0.0 if curriculum else 1.0
 
         self.g = 9.8
         self.H = 50  # rocket height (meters)
@@ -80,7 +87,7 @@ class Rocket(object):
         self.previous_state = self.state
         self.action_table = self.create_action_table()
 
-        self.state_dims = 9  # 9-dim features for neural network
+        self.state_dims = 11 if obs_forecast else 9  # neural network feature dim
         self.action_dims = len(self.action_table)
 
         if path_to_bg_img is None:
@@ -112,6 +119,10 @@ class Rocket(object):
             self.max_steps,                              # step_id
             np.deg2rad(20),                              # phi
         ], dtype=np.float32)
+        if obs_forecast:
+            # scale for the 2 extra features: stop_dist and brake_margin (meters)
+            self.feature_scale = np.concatenate(
+                [self.feature_scale, np.array([300.0, 300.0], dtype=np.float32)])
 
     def reset(self, state_dict=None):
         if state_dict is None:
@@ -124,7 +135,7 @@ class Rocket(object):
         self.step_id = 0
         self.already_landing = False
         self.already_crash = False
-        cv2.destroyAllWindows()
+        # No GUI side effects here: window teardown is owned by render callers.
         return self.get_features(self.state)
 
     def create_action_table(self):
@@ -150,10 +161,16 @@ class Rocket(object):
         xc = (self.world_x_max + self.world_x_min) / 2.0
         yc = (self.world_y_max + self.world_y_min) / 2.0
         if self.task == 'landing':
-            x = random.uniform(xc - x_range / 4.0, xc + x_range / 4.0)
-            y = yc + 0.4*y_range
-            theta = np.deg2rad(-85 if x<=0 else 85)
-            vy = -50
+            # Curriculum interpolates init from easy (d=0) to the original hard
+            # drop (d=1). At d=1 this reproduces the legacy init exactly, so
+            # evaluating on difficulty=1 stays comparable to the baseline.
+            d = float(np.clip(self.difficulty if self.curriculum else 1.0, 0.0, 1.0))
+            half_x = 40.0 + (x_range / 4.0 - 40.0) * d            # 40 -> 150 m
+            x = random.uniform(-half_x, half_x)
+            y = 120.0 + ((yc + 0.4 * y_range) - 120.0) * d        # 120 -> 510 m
+            theta_deg = 15.0 + (85.0 - 15.0) * d                  # 15 -> 85 deg
+            theta = np.deg2rad(-theta_deg if x <= 0 else theta_deg)
+            vy = -12.0 + (-50.0 - (-12.0)) * d                    # -12 -> -50 m/s
         elif self.task == 'hover':
             x = xc
             y = yc + 0.2 * y_range
@@ -252,6 +269,22 @@ class Rocket(object):
                  + abs(state['vy'] - desired_vy) / 20.
                  + abs(state['theta']) + .5 * abs(state['vtheta']))
 
+    def landing_proximity(self, state):
+        """Graded touchdown score in [0, 1] for the shaped_v2 soft-landing reward.
+
+        Product of four exp(-d/h) kernels over the same touchdown criteria used by
+        check_landing_success (speed / |x| / |theta| / |vtheta| with thresholds
+        15 m/s, 50 m, 10 deg, 10 deg/s). Exact success scores ~1.0; each dimension
+        decays smoothly past its threshold, so near-misses keep a gradient instead
+        of collapsing onto the flat crash penalty cliff.
+        """
+        v = np.hypot(state['vx'], state['vy'])
+        theta_lim = np.deg2rad(10)
+        return (np.exp(-max(0., v - 15.) / 15.)
+                * np.exp(-max(0., abs(state['x']) - self.target_r) / 50.)
+                * np.exp(-max(0., abs(state['theta']) - theta_lim) / theta_lim)
+                * np.exp(-max(0., abs(state['vtheta']) - theta_lim) / theta_lim))
+
     def shaped_landing_reward(self, state):
         progress = 2. * (self.landing_potential(state) - self.landing_potential(self.previous_state))
         height = max(0., state['y'] - self.H / 2)
@@ -262,8 +295,17 @@ class Rocket(object):
                          + 2. * abs(state['theta']) + .3 * abs(state['vtheta']))
         reward = progress - .005 - .02 * tracking_cost
         if self.already_landing:
+            if self.landing_reward == 'shaped_v2':
+                # proximity ~ 1 at touchdown (all margins satisfied): keep full bonus
+                return reward + 30. * self.landing_proximity(state)
             return reward + 30.
         if self.already_crash:
+            if self.landing_reward == 'shaped_v2':
+                # Soft cliff: graded partial credit near touchdown (-1 .. +27) so
+                # boundary exploration is no longer uniformly suppressed.
+                if state['y'] <= self.H / 2:
+                    return -1. + 28. * self.landing_proximity(state)
+                # Out-of-bounds / ceiling crash: fall through to the v1 penalty
             speed = np.hypot(state['vx'], state['vy'])
             severity = (min(speed / 15., 3.) + min(abs(state['x']) / 50., 3.)
                         + min(abs(state['theta']) / (np.pi / 18), 3.)
@@ -276,7 +318,7 @@ class Rocket(object):
     def calculate_reward(self, state):
         if self.task == 'hover' and self.hover_reward == 'shaped_v1':
             return self.shaped_hover_reward(state)
-        if self.task == 'landing' and self.landing_reward == 'shaped_v1':
+        if self.task == 'landing' and self.landing_reward in ('shaped_v1', 'shaped_v2'):
             return self.shaped_landing_reward(state)
 
         x_range = self.world_x_max - self.world_x_min
@@ -347,11 +389,16 @@ class Rocket(object):
         vx_new, vy_new = vx + ax * self.dt, vy + ay * self.dt
         theta_new = theta + vtheta*self.dt + 0.5 * atheta * (self.dt**2)
         vtheta_new = vtheta + atheta * self.dt
+        # Wrap attitude angle to [-pi, pi] so abs(theta) checks in crash/landing
+        # and rewards stay correct after multi-loop rotations.
+        theta_new = self.attitude_error(theta_new)
         phi = np.clip(phi + self.dt*vphi, -np.deg2rad(20), np.deg2rad(20))
 
         self.state = {
             'x': x_new, 'y': y_new, 'vx': vx_new, 'vy': vy_new,
             'theta': theta_new, 'vtheta': vtheta_new,
+            # 'f' is the selected thrust acceleration level (thrust/mass, m/s^2),
+            # not a force; render() thresholds are calibrated to this convention.
             'phi': phi, 'f': f,
             'step_id': self.step_id, 'action_': action
         }
@@ -393,11 +440,16 @@ class Rocket(object):
         vtheta = state['vtheta']
         step_id = state['step_id']
         phi = state['phi']
-        features = np.array([
-            x, y, vx, vy,
-            np.sin(theta), np.cos(theta),
-            vtheta, step_id, phi
-        ], dtype=np.float32)
+        feats = [x, y, vx, vy, np.sin(theta), np.cos(theta), vtheta, step_id, phi]
+        if self.obs_forecast:
+            # Non-redundant braking-forecast features (height is already feature[1]
+            # for landing since target_y == H/2):
+            #  stop_dist    = vy^2 / (2 a_max): runway needed to null vertical speed
+            #  brake_margin = height - stop_dist: >0 can still stop before touchdown
+            height = max(0.0, state['y'] - self.H / 2)
+            stop_dist = (vy * vy) / (2.0 * self.g)
+            feats += [stop_dist, height - stop_dist]
+        features = np.array(feats, dtype=np.float32)
         return features / self.feature_scale
 
 

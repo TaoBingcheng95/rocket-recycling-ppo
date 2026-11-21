@@ -1,10 +1,13 @@
 """PPO-Clip with GAE, normalized physical inputs and independent value/policy nets."""
+import logging
 from collections import deque
 import numpy as np
 import torch
 from torch import nn
 from torch.distributions import Categorical
 from src.rocket import Rocket  # Only for PPOCollector environment creation
+
+logger = logging.getLogger(__name__)
 
 
 
@@ -57,6 +60,7 @@ def update_ppo(net, batch, epochs=4, minibatch_size=256, clip_ratio=.2,
     advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
     
     last_actor = last_critic = 0.
+    skipped_batches = 0
     for epoch in range(epochs):
         # --- KL early stopping: measure divergence before each epoch ---
         with torch.no_grad():
@@ -84,26 +88,36 @@ def update_ppo(net, batch, epochs=4, minibatch_size=256, clip_ratio=.2,
             loss = actor_loss + value_coef * critic_loss - entropy_coef * distribution.entropy().mean()
             
             if not torch.isfinite(loss):
-                raise FloatingPointError('Non-finite PPO loss')
+                # Skip this minibatch instead of killing a long training run.
+                skipped_batches += 1
+                continue
             
             net.optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            # Optional: gradient clipping for stability
-            grad_norm = nn.utils.clip_grad_norm_(net.parameters(), 
-                                                max_norm=max_grad_norm, 
-                                                error_if_nonfinite=True,)
+            # Gradient clipping for stability; non-finite gradients discard
+            # this minibatch only (grads zeroed), training continues.
+            try:
+                nn.utils.clip_grad_norm_(net.parameters(),
+                                         max_norm=max_grad_norm,
+                                         error_if_nonfinite=True)
+            except FloatingPointError:
+                net.optimizer.zero_grad(set_to_none=True)
+                skipped_batches += 1
+                continue
             net.optimizer.step()
             
             last_actor, last_critic = actor_loss.item(), critic_loss.item()
     
+    if skipped_batches:
+        logger.warning('Skipped %d minibatch updates with non-finite loss/grads', skipped_batches)
     return last_actor, last_critic
 
 
 class PhysicalMLP(nn.Module):
-    def __init__(self, output_dim):
+    def __init__(self, output_dim, input_dim=9):
         super().__init__()
         self.output_dim = output_dim
-        self.layers = nn.Sequential(nn.Linear(9, 64), 
+        self.layers = nn.Sequential(nn.Linear(input_dim, 64), 
                                     nn.Tanh(), 
                                     nn.Linear(64, 64), 
                                     nn.Tanh(), 
@@ -122,10 +136,10 @@ class PhysicalMLP(nn.Module):
 
 
 class PPOActorCritic(nn.Module):
-    def __init__(self, task='hover', learning_rate=3e-4):
+    def __init__(self, task='hover', learning_rate=3e-4, input_dim=9):
         super().__init__()
-        self.actor = PhysicalMLP(output_dim=9)
-        self.critic = PhysicalMLP(output_dim=1)
+        self.actor = PhysicalMLP(output_dim=9, input_dim=input_dim)
+        self.critic = PhysicalMLP(output_dim=1, input_dim=input_dim)
         self.softmax = nn.Softmax(dim=-1)
         self.optimizer = torch.optim.Adam(self.parameters(), lr=learning_rate, eps=1e-5)
         self.scheduler = None
@@ -138,20 +152,27 @@ class PPOActorCritic(nn.Module):
         return probs, value
 
     def get_action(self, features, deterministic=False):
-        """Get action from pre-processed features (9-dim)."""
+        """Get one action from pre-processed features (9-dim).
+
+        Accepts exactly one observation; batched acting lives in
+        PPOCollector.collect. Returns (action_id, log_prob, value), detached.
+        """
         features = torch.as_tensor(features, dtype=torch.float32, device=next(self.parameters()).device)
         if features.dim() == 1:
             features = features.unsqueeze(0)
+        if features.shape[0] != 1:
+            raise ValueError('get_action expects a single observation, got batch size %d'
+                             % features.shape[0])
         probs, value = self.forward(features)
-        probs = probs.squeeze() # probs = probs[0, :]
-        value = value.squeeze() # value = value[0]
+        probs = probs.squeeze(0)  # (action_dims,)
+        value = value.squeeze(0)  # scalar
         distribution = Categorical(probs=probs)
         if deterministic:
             action_id = probs.argmax(-1)
             return action_id.item(), distribution.log_prob(action_id).detach(), value.detach()
         else:
             action_id = distribution.sample()
-            return action_id.item(), distribution.log_prob(action_id), value
+            return action_id.item(), distribution.log_prob(action_id).detach(), value.detach()
 
 
 class PPOCollector:
@@ -166,17 +187,24 @@ class PPOCollector:
                     landing_reward="legacy",
                     drag_model="quadratic", 
                     drag_coefficient=.004, 
-                    hover_reward="legacy"):
+                    hover_reward="legacy",
+                    obs_forecast=False, curriculum=False, curriculum_total=8000):
         
         # Create parallel envs; only env 0 renders (for preview)
         self.envs = [Rocket(max_steps, task,
                             landing_reward=landing_reward,
                             drag_model=drag_model, 
                             drag_coefficient=drag_coefficient, 
-                            hover_reward=hover_reward)
+                            hover_reward=hover_reward,
+                            obs_forecast=obs_forecast, curriculum=curriculum)
                      for _ in range(num_envs)]
         self.num_envs = num_envs
         self.task = task
+        # Observation width follows the env (9 legacy, 11 with forecast features)
+        self.obs_dim = self.envs[0].state_dims
+        # Curriculum schedule (open-loop): difficulty ramps 0->1 over episodes
+        self.curriculum = curriculum
+        self.curriculum_total = curriculum_total
         # Current observations for all envs (9-dim features)
         self.states = np.stack([env.reset() for env in self.envs])
         # Per-env cumulative reward within the current episode
@@ -192,11 +220,23 @@ class PPOCollector:
         self.hover_windows = [deque(maxlen=100) for _ in self.envs]
 
     def _check_success(self, env, i):
-        """Task-specific success check for the current episode."""
+        """Task-specific success signal for the current episode.
+
+        landing: binary touchdown AND-gate (bool, 0/1).
+        hover: continuous fraction of stable frames in the last-100-step window,
+            in [0, 1]. This replaced the old binary ">=80 stable frames" gate: the
+            gate saturated at 1.0 for any converged policy (the final 100 steps of
+            an 800-step hover are almost always all-stable), so it could not reveal
+            drift until it collapsed below 80 outright. The raw fraction degrades
+            smoothly (0.98 -> 0.90 -> 0.82), giving early warning of the late-stage
+            policy churn seen in long hover runs.
+        """
         if env.task == 'landing':
             return env.already_landing
-        # hover: window must be full with >= 80% stable frames
-        return len(self.hover_windows[i]) == 100 and sum(self.hover_windows[i]) >= 80
+        window = self.hover_windows[i]
+        if len(window) == 0:
+            return 0.0
+        return sum(window) / len(window)
 
     def _step_envs(self, t, actions_t, rewards, terminated, truncated,
                    finished_rewards, timeout_values, net):
@@ -212,9 +252,12 @@ class PPOCollector:
             # Timeout: max steps reached without a terminal event
             timeout = env.step_id >= env.max_steps and not done
             rewards[t, i] = reward
-            # Deadline failure: shaped_v1 landing treats timeout as termination
+            # Deadline failure: the shaped landing rewards (v1 and v2) both apply a
+            # terminal -20 timeout penalty in shaped_landing_reward, so a timeout is
+            # treated as termination (no critic bootstrap) for consistency. Must list
+            # every shaped_* variant, else a new one silently bootstraps and skews GAE.
             deadline_failure = (timeout and env.task == 'landing'
-                                and env.landing_reward == 'shaped_v1')
+                                and env.landing_reward in ('shaped_v1', 'shaped_v2'))
             terminated[t, i] = done or deadline_failure
             truncated[t, i] = timeout and not deadline_failure
             # Accumulate episode reward
@@ -262,8 +305,13 @@ class PPOCollector:
             finished_rewards) with shape (horizon*num_envs, ...) for the
             first five elements.
         """
+        # Curriculum: raise initial-state difficulty with episodes completed so far
+        if self.curriculum:
+            d = min(1.0, self.completed / max(1, self.curriculum_total))
+            for env in self.envs:
+                env.difficulty = d
         # --- Allocate rollout buffers ---
-        observations = np.empty((horizon, self.num_envs, 9), dtype=np.float32)
+        observations = np.empty((horizon, self.num_envs, self.obs_dim), dtype=np.float32)
         actions = torch.empty((horizon, self.num_envs), dtype=torch.long)
         rewards = torch.empty((horizon, self.num_envs))
         terminated = torch.zeros((horizon, self.num_envs), dtype=torch.bool)
@@ -293,7 +341,7 @@ class PPOCollector:
             rewards, old_values, terminated, truncated,
             timeout_values, last_values, gamma, gae_lambda)
         self.steps += horizon * self.num_envs
-        batch = (torch.from_numpy(observations.reshape(-1, 9)), 
+        batch = (torch.from_numpy(observations.reshape(-1, self.obs_dim)), 
                  actions.reshape(-1), 
                  old_log_probs.reshape(-1), 
                  advantages.reshape(-1), 
