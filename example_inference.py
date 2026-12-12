@@ -1,3 +1,6 @@
+"""
+python example_inference.py --ckpt ckpts/landing_ppo_quadratic_0.004/20261121115717
+"""
 from pathlib import Path
 import argparse
 import os
@@ -34,6 +37,7 @@ def resolve_obs_forecast(checkpoint):
             raise ValueError(f'Unexpected actor input dim {input_dim}')
         obs_forecast = input_dim == 11
     return obs_forecast, input_dim
+
 
 
 if __name__ == '__main__':
